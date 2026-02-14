@@ -326,6 +326,43 @@ export const DiscordAccountSchema = z
       })
       .strict()
       .optional(),
+    agentComponents: z
+      .object({
+        enabled: z.boolean().optional(),
+        rateLimit: z
+          .object({
+            enabled: z.boolean().optional(),
+            maxInteractions: z.number().int().positive().optional(),
+            windowMs: z.number().int().positive().optional(),
+            cleanupIntervalMs: z.number().int().positive().optional(),
+            componentTypeLimits: z
+              .object({
+                button: z
+                  .object({
+                    maxInteractions: z.number().int().positive().optional(),
+                    windowMs: z.number().int().positive().optional(),
+                  })
+                  .strict()
+                  .optional(),
+                selectMenu: z
+                  .object({
+                    maxInteractions: z.number().int().positive().optional(),
+                    windowMs: z.number().int().positive().optional(),
+                  })
+                  .strict()
+                  .optional(),
+              })
+              .strict()
+              .optional(),
+            perComponentId: z.boolean().optional(),
+            rateLimitMessage: z.string().optional(),
+            logViolations: z.boolean().optional(),
+          })
+          .strict()
+          .optional(),
+      })
+      .strict()
+      .optional(),
     responsePrefix: z.string().optional(),
   })
   .strict();
