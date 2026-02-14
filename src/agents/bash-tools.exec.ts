@@ -4,6 +4,15 @@ import { Type } from "@sinclair/typebox";
 import crypto from "node:crypto";
 import path from "node:path";
 import type { BashSandboxConfig } from "./bash-tools.shared.js";
+import { parseCommand } from "../security/command-parser.js";
+import { validateCommand, SECURITY_PROFILES } from "../security/command-validator.js";
+import { 
+  CommandSecurityError, 
+  CommandTier, 
+  RiskIndicator,
+  ParsedCommand,
+  ValidationResult
+} from "../security/command-security-types.js";
 import {
   type ExecAsk,
   type ExecHost,
@@ -433,6 +442,9 @@ async function runExecProcess(opts: {
   sessionKey?: string;
   timeoutSec: number;
   onUpdate?: (partialResult: AgentToolResult<ExecToolDetails>) => void;
+  // Security enhancement parameters
+  parsedCommand?: ParsedCommand;
+  validationResult?: ValidationResult;
 }): Promise<ExecProcessHandle> {
   const startedAt = Date.now();
   const sessionId = createSessionSlug();
@@ -440,7 +452,54 @@ async function runExecProcess(opts: {
   let pty: PtyHandle | null = null;
   let stdin: SessionStdin | undefined;
 
-  if (opts.sandbox) {
+  // Security enhancement: Use secure execution for simple commands
+  const shouldUseDirectExecution = opts.parsedCommand?.tier === CommandTier.SIMPLE && 
+    opts.validationResult?.executionMethod === 'direct' && 
+    !opts.sandbox && 
+    !opts.usePty;
+
+  if (shouldUseDirectExecution && opts.parsedCommand && opts.validationResult) {
+    // SECURITY: Execute simple commands without shell to prevent injection
+    try {
+      const { child: spawned } = await spawnWithFallback({
+        argv: [opts.parsedCommand.executable, ...opts.parsedCommand.arguments],
+        options: {
+          cwd: opts.workdir,
+          env: opts.env,
+          detached: process.platform !== "win32",
+          stdio: ["pipe", "pipe", "pipe"],
+          windowsHide: true,
+          // CRITICAL: No shell interpretation for security
+          shell: false,
+        },
+        fallbacks: [
+          {
+            label: "no-detach",
+            options: { detached: false },
+          },
+        ],
+        onFallback: (err, fallback) => {
+          const errText = formatSpawnError(err);
+          const warning = `Warning: secure spawn failed (${errText}); retrying with ${fallback.label}.`;
+          logWarn(`exec: secure spawn failed (${errText}); retrying with ${fallback.label}.`);
+          opts.warnings.push(warning);
+        },
+      });
+      child = spawned as ChildProcessWithoutNullStreams;
+      stdin = child.stdin;
+      
+      // Log the secure execution for audit trail
+      logInfo(`exec: using secure direct execution for command: ${opts.parsedCommand.executable} (no shell)`);
+    } catch (err) {
+      const errText = String(err);
+      opts.warnings.push(`Warning: secure execution failed (${errText}), falling back to shell execution.`);
+      logWarn(`exec: secure execution failed (${errText}), falling back to shell execution.`);
+      // Fall through to regular shell execution below
+    }
+  }
+
+  // Regular execution paths (when secure execution isn't used or failed)
+  if (!child && !pty && opts.sandbox) {
     const { child: spawned } = await spawnWithFallback({
       argv: [
         "docker",
@@ -849,9 +908,50 @@ export function createExecTool(
         throw new Error("Provide a command to start.");
       }
 
+      // SECURITY: Parse and validate command for injection vulnerabilities
+      let parsedCommand;
+      try {
+        parsedCommand = parseCommand(params.command);
+      } catch (error) {
+        if (error instanceof CommandSecurityError) {
+          throw new Error(`Command security violation: ${error.message}`);
+        }
+        throw new Error(`Command parsing failed: ${error}`);
+      }
+
+      // Determine security profile based on context
+      let securityProfile = 'standard';
+      if (defaults?.messageProvider === 'ai' || defaults?.messageProvider === 'agent') {
+        securityProfile = 'strict';  // Use strict profile for AI-generated commands
+      }
+      if (defaults?.sandbox) {
+        securityProfile = 'sandbox';  // Sandbox execution is available
+      }
+
+      // Validate command against security policy
+      const securityConfig = SECURITY_PROFILES[securityProfile];
+      const validation = validateCommand(parsedCommand, securityConfig);
+
+      if (!validation.valid) {
+        const errorMsg = `Command blocked for security reasons: ${validation.errors.join('; ')}`;
+        logWarn(`exec: ${errorMsg} (command: ${params.command})`);
+        throw new Error(errorMsg);
+      }
+
+      // Log security analysis for audit trail
+      logInfo(`exec: security analysis - tier: ${CommandTier[parsedCommand.tier]}, ` +
+        `method: ${validation.executionMethod}, ` +
+        `features: [${parsedCommand.shellFeatures.join(', ')}], ` +
+        `risks: [${parsedCommand.riskIndicators.map(r => RiskIndicator[r]).join(', ')}]`);
+
       const maxOutput = DEFAULT_MAX_OUTPUT;
       const pendingMaxOutput = DEFAULT_PENDING_MAX_OUTPUT;
       const warnings: string[] = [];
+
+      // Add security warnings to the warnings array
+      if (validation.warnings.length > 0) {
+        warnings.push(...validation.warnings.map(w => `Security: ${w}`));
+      }
       const backgroundRequested = params.background === true;
       const yieldRequested = typeof params.yieldMs === "number";
       if (!allowBackground && (backgroundRequested || yieldRequested)) {
@@ -1426,6 +1526,8 @@ export function createExecTool(
                 scopeKey: defaults?.scopeKey,
                 sessionKey: notifySessionKey,
                 timeoutSec: effectiveTimeout,
+                parsedCommand,
+                validationResult: validation,
               });
             } catch {
               emitExecSystemEvent(
@@ -1523,6 +1625,8 @@ export function createExecTool(
         sessionKey: notifySessionKey,
         timeoutSec: effectiveTimeout,
         onUpdate,
+        parsedCommand,
+        validationResult: validation,
       });
 
       let yielded = false;
