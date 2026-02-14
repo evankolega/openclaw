@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { randomUUID, randomBytes } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { resolveStateDir } from "../config/paths.js";
@@ -232,7 +232,9 @@ function scopesAllow(requested: string[], allowed: string[]): boolean {
 }
 
 function newToken() {
-  return randomUUID().replaceAll("-", "");
+  // Generate 32 bytes (256 bits) of cryptographically secure random data
+  // and encode as base64url for a secure, URL-safe token
+  return randomBytes(32).toString('base64url');
 }
 
 export async function listDevicePairing(baseDir?: string): Promise<DevicePairingList> {
