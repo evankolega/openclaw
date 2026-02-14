@@ -3,6 +3,9 @@
  *
  * Loads hook handlers from external modules based on configuration
  * and from directory-based discovery (bundled, managed, workspace)
+ * 
+ * SECURITY: This module implements secure path validation to prevent
+ * CWE-94 (Code Injection) vulnerabilities in dynamic module loading.
  */
 
 import path from "node:path";
@@ -13,9 +16,106 @@ import { resolveHookConfig } from "./config.js";
 import { shouldIncludeHook } from "./config.js";
 import { registerInternalHook } from "./internal-hooks.js";
 import { loadWorkspaceHookEntries } from "./workspace.js";
+import {
+  validateModulePath,
+  validateExtraHooksDir,
+  PathValidationError,
+  getErrorDescription,
+  type ValidatedModulePath,
+} from "./security.js";
+import { resolveBundledHooksDir } from "./bundled-dir.js";
+import { CONFIG_DIR } from "../utils.js";
+
+/**
+ * Builds the list of allowed base directories for hook loading.
+ * This creates the security boundary for dynamic module loading.
+ * 
+ * @param cfg - OpenClaw configuration
+ * @param workspaceDir - Workspace directory for hook discovery
+ * @returns Array of validated allowed directories
+ */
+function buildAllowedBaseDirs(cfg: OpenClawConfig, workspaceDir: string): string[] {
+  const allowedDirs: string[] = [];
+
+  // Always allow bundled hooks directory
+  try {
+    const bundledDir = resolveBundledHooksDir();
+    if (bundledDir) {
+      allowedDirs.push(bundledDir);
+    }
+  } catch {
+    // bundled dir not found - continue without it
+  }
+
+  // Always allow managed hooks directory
+  const managedHooksDir = path.join(CONFIG_DIR, "hooks");
+  allowedDirs.push(managedHooksDir);
+
+  // Allow workspace hooks directory
+  if (workspaceDir) {
+    const workspaceHooksDir = path.join(workspaceDir, "hooks");
+    allowedDirs.push(workspaceHooksDir);
+  }
+
+  // Validate and add extra directories from config
+  const extraDirs = cfg.hooks?.internal?.load?.extraDirs ?? [];
+  for (const extraDir of extraDirs) {
+    if (typeof extraDir === "string" && extraDir.trim()) {
+      const validation = validateExtraHooksDir(extraDir.trim());
+      if (validation.valid) {
+        allowedDirs.push(validation.path);
+      } else {
+        console.warn(
+          `[security] Rejected invalid extra hooks directory: ${getErrorDescription(validation.reason)}`
+        );
+      }
+    }
+  }
+
+  return allowedDirs;
+}
+
+/**
+ * Securely imports a hook module after path validation.
+ * 
+ * @param handlerPath - Path to the handler module (will be validated)
+ * @param allowedBaseDirs - List of allowed base directories
+ * @param hookName - Name of the hook (for logging)
+ * @returns The imported module or throws an error
+ */
+async function secureImportHookModule(
+  handlerPath: string,
+  allowedBaseDirs: string[],
+  hookName: string,
+): Promise<Record<string, unknown>> {
+  // SECURITY: Validate path before dynamic import
+  const validation = validateModulePath(handlerPath, {
+    allowedBaseDirs,
+    resolveSymlinks: true,
+  });
+
+  if (!validation.valid) {
+    const errorMsg = `Invalid hook path for '${hookName}': ${getErrorDescription(validation.reason)}`;
+    console.error(`[security] ${errorMsg}`);
+    throw new Error(errorMsg);
+  }
+
+  // Path is validated - safe to import with cache busting
+  const url = pathToFileURL(validation.path).href;
+  const cacheBustedUrl = `${url}?t=${Date.now()}`;
+  
+  try {
+    return (await import(cacheBustedUrl)) as Record<string, unknown>;
+  } catch (error) {
+    throw new Error(
+      `Failed to import hook module '${hookName}': ${error instanceof Error ? error.message : String(error)}`
+    );
+  }
+}
 
 /**
  * Load and register all hook handlers
+=======
  *
  * Loads hooks from both:
  * 1. Directory-based discovery (bundled, managed, workspace)
@@ -46,6 +146,8 @@ export async function loadInternalHooks(
 
   // 1. Load hooks from directories (new system)
   try {
+    // Build allowed directories for security validation
+    const allowedBaseDirs = buildAllowedBaseDirs(cfg, workspaceDir);
     const hookEntries = loadWorkspaceHookEntries(workspaceDir, { config: cfg });
 
     // Filter by eligibility
@@ -60,10 +162,12 @@ export async function loadInternalHooks(
       }
 
       try {
-        // Import handler module with cache-busting
-        const url = pathToFileURL(entry.hook.handlerPath).href;
-        const cacheBustedUrl = `${url}?t=${Date.now()}`;
-        const mod = (await import(cacheBustedUrl)) as Record<string, unknown>;
+        // SECURITY: Use secure import with path validation
+        const mod = await secureImportHookModule(
+          entry.hook.handlerPath,
+          allowedBaseDirs,
+          entry.hook.name,
+        );
 
         // Get handler function (default or named export)
         const exportName = entry.metadata?.export ?? "default";
@@ -107,36 +211,42 @@ export async function loadInternalHooks(
 
   // 2. Load legacy config handlers (backwards compatibility)
   const handlers = cfg.hooks.internal.handlers ?? [];
-  for (const handlerConfig of handlers) {
-    try {
-      // Resolve module path (absolute or relative to cwd)
-      const modulePath = path.isAbsolute(handlerConfig.module)
-        ? handlerConfig.module
-        : path.join(process.cwd(), handlerConfig.module);
+  if (handlers.length > 0) {
+    // Reuse the same allowed directories for consistency
+    const allowedBaseDirs = buildAllowedBaseDirs(cfg, workspaceDir);
+    
+    for (const handlerConfig of handlers) {
+      try {
+        // Resolve module path (absolute or relative to managed hooks dir)
+        const modulePath = path.isAbsolute(handlerConfig.module)
+          ? handlerConfig.module
+          : path.join(CONFIG_DIR, "hooks", handlerConfig.module);
 
-      // Import the module with cache-busting to ensure fresh reload
-      const url = pathToFileURL(modulePath).href;
-      const cacheBustedUrl = `${url}?t=${Date.now()}`;
-      const mod = (await import(cacheBustedUrl)) as Record<string, unknown>;
+        // SECURITY: Use secure import with path validation
+        const mod = await secureImportHookModule(
+          modulePath,
+          allowedBaseDirs,
+          `legacy-${handlerConfig.event}`,
+        );
 
       // Get the handler function
       const exportName = handlerConfig.export ?? "default";
       const handler = mod[exportName];
 
       if (typeof handler !== "function") {
-        console.error(`Hook error: Handler '${exportName}' from ${modulePath} is not a function`);
+        console.error(`Hook error: Handler '${exportName}' from legacy config is not a function`);
         continue;
       }
 
       // Register the handler
       registerInternalHook(handlerConfig.event, handler as InternalHookHandler);
       console.log(
-        `Registered hook (legacy): ${handlerConfig.event} -> ${modulePath}${exportName !== "default" ? `#${exportName}` : ""}`,
+        `Registered hook (legacy): ${handlerConfig.event} -> ${path.basename(handlerConfig.module)}${exportName !== "default" ? `#${exportName}` : ""}`,
       );
       loadedCount++;
     } catch (err) {
       console.error(
-        `Failed to load hook handler from ${handlerConfig.module}:`,
+        `Failed to load legacy hook handler from ${path.basename(handlerConfig.module)}:`,
         err instanceof Error ? err.message : String(err),
       );
     }
