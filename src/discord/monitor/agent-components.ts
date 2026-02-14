@@ -10,7 +10,7 @@ import { ButtonStyle, ChannelType } from "discord-api-types/v10";
 import type { OpenClawConfig } from "../../config/config.js";
 import { logVerbose } from "../../globals.js";
 import { enqueueSystemEvent } from "../../infra/system-events.js";
-import { logDebug, logError } from "../../logger.js";
+import { logDebug, logError, logWarn } from "../../logger.js";
 import { buildPairingReply } from "../../pairing/pairing-messages.js";
 import {
   readChannelAllowFromStore,
@@ -27,6 +27,7 @@ import {
   resolveDiscordUserAllowed,
 } from "./allow-list.js";
 import { formatDiscordUserTag } from "./format.js";
+import { ComponentRateLimiterManager, type RateLimitedComponentType } from "./component-rate-limiter-manager.js";
 
 const AGENT_BUTTON_KEY = "agent";
 const AGENT_SELECT_KEY = "agentsel";
@@ -90,6 +91,91 @@ function formatUsername(user: { username: string; discriminator?: string | null 
     return `${user.username}#${user.discriminator}`;
   }
   return user.username;
+}
+
+/**
+ * Checks rate limit for a component interaction and handles violations.
+ * 
+ * SECURITY: This check happens BEFORE authorization to prevent
+ * resource exhaustion attacks from unauthenticated users.
+ * 
+ * @param interaction - The Discord interaction
+ * @param componentType - Type of component being interacted with
+ * @returns True if interaction is allowed, false if rate limited
+ */
+async function checkComponentRateLimit(
+  interaction: AgentComponentInteraction,
+  componentType: RateLimitedComponentType,
+  componentId: string
+): Promise<boolean> {
+  const manager = ComponentRateLimiterManager.getInstanceOrNull();
+  
+  // If rate limiting is not configured, allow all interactions
+  if (!manager) {
+    return true;
+  }
+
+  const userId = interaction.user?.id;
+  const channelId = interaction.rawData.channel_id;
+  const guildId = interaction.rawData.guild_id ?? undefined;
+
+  // Validate required fields
+  if (!userId || !channelId) {
+    // This shouldn't happen in normal operation, but handle gracefully
+    logWarn('Component rate limit check missing required fields', {
+      hasUserId: !!userId,
+      hasChannelId: !!channelId,
+      componentType,
+    });
+    
+    // Fail closed - deny if we can't properly identify the interaction
+    return false;
+  }
+
+  const result = manager.checkAndRecord(
+    {
+      userId,
+      channelId,
+      componentType,
+      componentId,
+    },
+    guildId
+  );
+
+  // Handle rate limit violation
+  if (!result.allowed) {
+    // Log rate limit violation if configured
+    if (manager.shouldLogViolations()) {
+      logWarn('Component interaction rate limit exceeded', {
+        userId,
+        channelId,
+        guildId,
+        componentType,
+        componentId,
+        limit: result.limit,
+        resetAfterMs: result.resetAfterMs,
+      });
+    }
+
+    // Send rate limit response to user
+    const message = manager.getRateLimitMessage();
+    try {
+      await interaction.reply({
+        content: message,
+        ephemeral: true,
+      });
+    } catch (error) {
+      // Interaction may have already been acknowledged or expired
+      logDebug('Failed to send rate limit response', {
+        error: error instanceof Error ? error.message : 'Unknown error',
+        userId,
+      });
+    }
+
+    return false;
+  }
+
+  return true;
 }
 
 /**
@@ -210,6 +296,14 @@ export class AgentComponentButton extends Button {
     }
 
     const { componentId } = parsed;
+
+    // SECURITY: Rate limit check happens FIRST, before any authorization
+    // or resource-intensive operations. This prevents DoS attacks.
+    const rateLimitAllowed = await checkComponentRateLimit(interaction, 'button', componentId);
+    if (!rateLimitAllowed) {
+      // Rate limit response already sent by checkComponentRateLimit
+      return;
+    }
 
     // P1 FIX: Use interaction's actual channel_id instead of trusting customId
     // This prevents channel ID spoofing attacks where an attacker crafts a button
@@ -377,6 +471,14 @@ export class AgentSelectMenu extends StringSelectMenu {
     }
 
     const { componentId } = parsed;
+
+    // SECURITY: Rate limit check happens FIRST, before any authorization
+    // or resource-intensive operations. This prevents DoS attacks.
+    const rateLimitAllowed = await checkComponentRateLimit(interaction, 'selectMenu', componentId);
+    if (!rateLimitAllowed) {
+      // Rate limit response already sent by checkComponentRateLimit
+      return;
+    }
 
     // Use interaction's actual channel_id (trusted source from Discord)
     // This prevents channel spoofing attacks

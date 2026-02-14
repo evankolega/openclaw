@@ -28,6 +28,7 @@ import { resolveDiscordUserAllowlist } from "../resolve-users.js";
 import { normalizeDiscordToken } from "../token.js";
 import { createAgentComponentButton, createAgentSelectMenu } from "./agent-components.js";
 import { createExecApprovalButton, DiscordExecApprovalHandler } from "./exec-approvals.js";
+import { ComponentRateLimiterManager } from "./component-rate-limiter-manager.js";
 import { registerGateway, unregisterGateway } from "./gateway-registry.js";
 import {
   DiscordMessageListener,
@@ -478,6 +479,18 @@ export async function monitorDiscordProvider(opts: MonitorDiscordOpts = {}) {
   const agentComponentsConfig = discordCfg.agentComponents ?? {};
   const agentComponentsEnabled = agentComponentsConfig.enabled ?? true;
 
+  // Initialize component rate limiter if agent components are enabled
+  if (agentComponentsEnabled) {
+    const rateLimitConfig = agentComponentsConfig.rateLimit ?? {};
+    ComponentRateLimiterManager.initialize(rateLimitConfig);
+    logVerbose("Discord component rate limiter initialized", {
+      accountId: account.accountId,
+      enabled: rateLimitConfig.enabled ?? true,
+      maxInteractions: rateLimitConfig.maxInteractions ?? 5,
+      windowMs: rateLimitConfig.windowMs ?? 10000,
+    });
+  }
+
   const components: BaseMessageInteractiveComponent[] = [
     createDiscordCommandArgFallbackButton({
       cfg,
@@ -695,6 +708,10 @@ export async function monitorDiscordProvider(opts: MonitorDiscordOpts = {}) {
     abortSignal?.removeEventListener("abort", onAbort);
     if (execApprovalsHandler) {
       await execApprovalsHandler.stop();
+    }
+    // Cleanup rate limiter
+    if (agentComponentsEnabled && ComponentRateLimiterManager.isInitialized()) {
+      ComponentRateLimiterManager.getInstance().dispose();
     }
   }
 }
