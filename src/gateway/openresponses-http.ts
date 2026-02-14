@@ -43,7 +43,7 @@ import {
   setSseHeaders,
   writeDone,
 } from "./http-common.js";
-import { getBearerToken, resolveAgentIdForRequest, resolveSessionKey } from "./http-utils.js";
+import { getBearerToken, resolveAgentIdForRequest, resolveAuthorizedSessionKey, resolveSessionKey } from "./http-utils.js";
 import {
   CreateResponseBodySchema,
   type ContentPart,
@@ -250,7 +250,21 @@ function resolveOpenResponsesSessionKey(params: {
   agentId: string;
   user?: string | undefined;
 }): string {
+  // Legacy function wrapper - use resolveSessionKey for backward compatibility
+  // This should be migrated to use resolveAuthorizedSessionKey
   return resolveSessionKey({ ...params, prefix: "openresponses" });
+}
+
+/**
+ * Masks sensitive parts of session key for secure logging.
+ */
+function maskSessionKey(sessionKey: string): string {
+  const parts = sessionKey.split(':');
+  if (parts.length >= 4) {
+    // Mask the user ID portion: agent:agentId:prefix:userId -> agent:agentId:prefix:***
+    parts[parts.length - 1] = '***';
+  }
+  return parts.join(':');
 }
 
 function createEmptyUsage(): Usage {
@@ -474,7 +488,44 @@ export async function handleOpenResponsesHttpRequest(
     return true;
   }
   const agentId = resolveAgentIdForRequest({ req, model });
-  const sessionKey = resolveOpenResponsesSessionKey({ req, agentId, user });
+  
+  // Secure session resolution with proper authorization
+  const sessionResult = resolveAuthorizedSessionKey({
+    authResult,
+    req,
+    agentId,
+    user,
+    prefix: "openresponses",
+    options: {
+      // For backward compatibility during migration, allow admin access
+      // TODO: Set to false once all clients are migrated to user-scoped sessions
+      allowAdminAccess: true,
+      allowGenericSessions: false, // Enforce user-scoped sessions for security
+    },
+  });
+
+  if (!sessionResult.success) {
+    sendJson(res, sessionResult.error.status, {
+      error: {
+        message: sessionResult.error.message,
+        type: "authorization_error",
+        code: sessionResult.error.code,
+      },
+    });
+    return true;
+  }
+
+  const { sessionKey, userId } = sessionResult;
+
+  // Add security audit logging
+  if (process.env.NODE_ENV !== 'test') {
+    console.log('[SECURITY] OpenResponses request', {
+      userId: userId || 'anonymous',
+      sessionKey: maskSessionKey(sessionKey),
+      authMethod: authResult.method,
+      timestamp: new Date().toISOString(),
+    });
+  }
 
   // Build prompt from input
   const prompt = buildAgentPrompt(payload.input);
